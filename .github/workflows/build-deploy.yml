@@ -1,0 +1,187 @@
+# Reusable build + deploy for POC repos. Builds the image on a GitHub-hosted
+# runner, pushes it to GHCR, then deploys it from the in-cluster runner
+# (runs-on: k8s-deploy) into the app's own namespace with Kustomize.
+#
+# The calling repo must be onboarded first (onboard-app workflow in
+# apexkube-devops/platform-admin). That sets:
+#   secrets:   KUBE_TOKEN, KUBE_CA
+#   variables: KUBE_NAMESPACE, APP_NAME, APP_HOSTNAME
+#
+# Caller (pipeline.yml):
+#   deploy:
+#     needs: ci
+#     if: github.ref == 'refs/heads/main' && vars.APP_NAME != ''
+#     permissions: { contents: read, packages: write }
+#     uses: apexkube-devops/poc-platform/.github/workflows/build-deploy.yml@v1
+#     secrets: inherit
+name: build-deploy
+
+on:
+  workflow_call:
+    inputs:
+      kustomize-dir:
+        description: Directory holding the app's kustomization.yaml
+        type: string
+        default: deploy
+      kubectl-version:
+        type: string
+        default: v1.37.1
+      ref:
+        description: Commit to build and deploy (default the triggering commit; set an older SHA to roll back)
+        type: string
+        default: ""
+    secrets:
+      KUBE_TOKEN:
+        required: true
+      KUBE_CA:
+        required: true
+    outputs:
+      image:
+        description: The image that was deployed
+        value: ${{ jobs.build.outputs.image }}
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.image.outputs.ref }}
+      sha: ${{ steps.image.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Image reference (ghcr.io/<owner>/<repo>:<short sha>, lowercase)
+        id: image
+        run: |
+          sha="$(git rev-parse HEAD)"
+          repo="${GITHUB_REPOSITORY,,}"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "ref=ghcr.io/${repo}:${sha::12}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64          # cluster nodes are x86_64
+          tags: ${{ steps.image.outputs.ref }}
+          build-args: APP_VERSION=${{ steps.image.outputs.sha }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    runs-on: k8s-deploy                   # in-cluster runner (Actions Runner Controller)
+    concurrency:
+      group: deploy-${{ github.repository }}
+      cancel-in-progress: false           # never cancel a deploy half-way
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+      APP: ${{ vars.APP_NAME }}
+      HOST: ${{ vars.APP_HOSTNAME }}
+      NAMESPACE: ${{ vars.KUBE_NAMESPACE }}
+      KDIR: ${{ inputs.kustomize-dir }}
+    steps:
+      - name: Check the repo is onboarded
+        run: |
+          missing=""
+          for v in APP NAMESPACE HOST; do [ -n "${!v}" ] || missing="$missing $v"; done
+          if [ -n "$missing" ]; then
+            echo "::error::Repo not onboarded (missing:$missing). Run onboard-app in apexkube-devops/platform-admin first."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.sha }}
+
+      - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+        with:
+          version: ${{ inputs.kubectl-version }}
+
+      - name: Configure kubectl (namespace-scoped deploy token)
+        env:
+          KUBE_TOKEN: ${{ secrets.KUBE_TOKEN }}
+          KUBE_CA: ${{ secrets.KUBE_CA }}
+        run: |
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$KUBECONFIG" >> "$GITHUB_ENV"
+          echo "$KUBE_CA" | base64 -d > "$RUNNER_TEMP/ca.crt"
+          kubectl config set-cluster homelab --server=https://kubernetes.default.svc \
+            --certificate-authority="$RUNNER_TEMP/ca.crt" >/dev/null
+          kubectl config set-credentials deployer --token="$KUBE_TOKEN" >/dev/null
+          kubectl config set-context deploy --cluster=homelab --user=deployer --namespace="$NAMESPACE" >/dev/null
+          kubectl config use-context deploy >/dev/null
+
+      - name: Render manifests (Kustomize overlay with this image, app name and host)
+        run: |
+          overlay="$KDIR/_ci"
+          mkdir -p "$overlay"
+          cat > "$overlay/kustomization.yaml" <<YAML
+          apiVersion: kustomize.config.k8s.io/v1beta1
+          kind: Kustomization
+          resources:
+            - ../
+          labels:
+            - pairs:
+                app.kubernetes.io/name: "${APP}"
+                app.kubernetes.io/version: "${IMAGE##*:}"
+          images:
+            - name: app-image
+              newName: "${IMAGE%:*}"
+              newTag: "${IMAGE##*:}"
+          patches:
+            - target: { kind: HTTPRoute, name: app }
+              patch: |-
+                - op: replace
+                  path: /spec/hostnames
+                  value: ["${HOST}"]
+            - target: { kind: VaultAuth, name: app }
+              patch: |-
+                - op: replace
+                  path: /spec/kubernetes/role
+                  value: "${APP}"
+            - target: { kind: VaultStaticSecret, name: app }
+              patch: |-
+                - op: replace
+                  path: /spec/path
+                  value: "k8s/${APP}/app"
+          YAML
+          kubectl kustomize "$overlay" > "$RUNNER_TEMP/rendered.yaml"
+          if grep -nE '^\s*namespace:' "$RUNNER_TEMP/rendered.yaml"; then
+            echo "::error::Manifests must not set namespace: the deploy token only works in $NAMESPACE"
+            exit 1
+          fi
+          grep -h "image:" "$RUNNER_TEMP/rendered.yaml"
+
+      - name: Deploy
+        run: |
+          kubectl apply -f "$RUNNER_TEMP/rendered.yaml"
+          kubectl rollout status deployment/app --timeout=180s
+
+      - name: Health check through the Service
+        run: |
+          # Uses the app's own image (already pulled, no extra registry) to call /healthz.
+          kubectl run "healthz-${GITHUB_RUN_ID}" --rm -i --restart=Never --quiet \
+            --image="$IMAGE" --command -- \
+            python -c "import urllib.request as u; u.urlopen('http://app/healthz', timeout=10)" \
+            || { echo "::error::/healthz did not answer through the Service"; exit 1; }
+
+      - name: Summary
+        if: always()
+        run: |
+          kubectl get deploy,pods,svc,httproute -o wide || true
+          echo "### Deployed \`$IMAGE\` to \`$NAMESPACE\` → http://$HOST/" >> "$GITHUB_STEP_SUMMARY"

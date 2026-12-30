@@ -1,0 +1,138 @@
+# Reusable CI for POC repos: lint, type-check, test, and (on pull requests) a
+# build check of the container image. Called from each POC's pipeline.yml:
+#
+#   jobs:
+#     ci:
+#       uses: apexkube-devops/poc-platform/.github/workflows/ci.yml@v1
+name: ci
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        description: Python version for lint and tests
+        type: string
+        default: "3.13"
+      build-check:
+        description: Build the image (without pushing) to catch Dockerfile breakage
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.txt
+
+      - name: Install into a virtual environment
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -r requirements.txt
+          .venv/bin/pip install -e '.[dev]'
+
+      - name: Lint (ruff)
+        run: |
+          .venv/bin/ruff check .
+          .venv/bin/ruff format --check .
+
+      - name: Type-check (mypy)
+        run: .venv/bin/mypy
+
+      - name: Test (pytest)
+        run: .venv/bin/pytest --cov --cov-report=term-missing
+
+  render-check:
+    # Renders deploy/ the way build-deploy.yml does, once as written and once with
+    # every component switched on, so manifest mistakes show up before main.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Render with test values
+        if: hashFiles('deploy/kustomization.yaml') != ''
+        env:
+          IMAGE: ghcr.io/example/app:000000000000
+          APP: render-check
+          HOST: render-check.apexkube.xyz
+        run: |
+          # Keep this overlay in step with the one in build-deploy.yml.
+          write_overlay() {
+            local dir="$1" base="$2"
+            mkdir -p "$dir"
+            cat > "$dir/kustomization.yaml" <<YAML
+          apiVersion: kustomize.config.k8s.io/v1beta1
+          kind: Kustomization
+          resources:
+            - ${base}
+          labels:
+            - pairs:
+                app.kubernetes.io/name: "${APP}"
+          images:
+            - name: app-image
+              newName: "${IMAGE%:*}"
+              newTag: "${IMAGE##*:}"
+          patches:
+            - target: { kind: HTTPRoute, name: app }
+              patch: |-
+                - op: replace
+                  path: /spec/hostnames
+                  value: ["${HOST}"]
+            - target: { kind: VaultAuth, name: app }
+              patch: |-
+                - op: replace
+                  path: /spec/kubernetes/role
+                  value: "${APP}"
+            - target: { kind: VaultStaticSecret, name: app }
+              patch: |-
+                - op: replace
+                  path: /spec/path
+                  value: "k8s/${APP}/app"
+          YAML
+          }
+          check() {
+            if grep -nE '^\s*namespace:' "$1"; then echo "::error::manifests must not set namespace"; exit 1; fi
+            if grep -n 'image: app-image' "$1"; then echo "::error::image placeholder was not replaced"; exit 1; fi
+          }
+
+          write_overlay deploy/_ci ../
+          kubectl kustomize deploy/_ci > /tmp/as-written.yaml
+          check /tmp/as-written.yaml
+
+          if [ -d deploy/components ]; then
+            mkdir -p deploy/_all
+            {
+              echo "apiVersion: kustomize.config.k8s.io/v1beta1"
+              echo "kind: Kustomization"
+              echo "resources: [../base]"
+              echo "components:"
+              for c in deploy/components/*/; do echo "  - ../components/$(basename "$c")"; done
+            } > deploy/_all/kustomization.yaml
+            write_overlay deploy/_ci_all ../_all
+            kubectl kustomize deploy/_ci_all > /tmp/all-components.yaml
+            check /tmp/all-components.yaml
+          fi
+          echo "Rendered kinds:"; grep -h '^kind:' /tmp/*.yaml | sort | uniq -c
+
+  build-check:
+    if: inputs.build-check && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          platforms: linux/amd64
+          cache-from: type=gha
