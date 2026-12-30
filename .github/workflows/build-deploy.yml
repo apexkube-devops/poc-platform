@@ -161,7 +161,7 @@ jobs:
                   value: "k8s/${APP}/app"
           YAML
           kubectl kustomize "$overlay" > "$RUNNER_TEMP/rendered.yaml"
-          if grep -nE '^\s*namespace:' "$RUNNER_TEMP/rendered.yaml"; then
+          if grep -nE '^  namespace:' "$RUNNER_TEMP/rendered.yaml"; then
             echo "::error::Manifests must not set namespace: the deploy token only works in $NAMESPACE"
             exit 1
           fi

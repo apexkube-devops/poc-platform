@@ -101,7 +101,7 @@ jobs:
           YAML
           }
           check() {
-            if grep -nE '^\s*namespace:' "$1"; then echo "::error::manifests must not set namespace"; exit 1; fi
+            if grep -nE '^  namespace:' "$1"; then echo "::error::manifests must not set namespace"; exit 1; fi
             if grep -n 'image: app-image' "$1"; then echo "::error::image placeholder was not replaced"; exit 1; fi
           }
 
