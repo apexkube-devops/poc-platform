@@ -105,8 +105,10 @@ jobs:
             if grep -n 'image: app-image' "$1"; then echo "::error::image placeholder was not replaced"; exit 1; fi
           }
 
-          write_overlay deploy/_ci ../
-          kubectl kustomize deploy/_ci > /tmp/as-written.yaml
+          # The overlay sits beside deploy/, not inside it: Kustomize rejects an
+          # overlay whose base is one of its own parent directories.
+          write_overlay deploy-ci ../deploy
+          kubectl kustomize deploy-ci > /tmp/as-written.yaml
           check /tmp/as-written.yaml
 
           if [ -d deploy/components ]; then

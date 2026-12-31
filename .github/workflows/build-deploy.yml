@@ -128,13 +128,17 @@ jobs:
 
       - name: Render manifests (Kustomize overlay with this image, app name and host)
         run: |
-          overlay="$KDIR/_ci"
+          # The overlay sits beside $KDIR, not inside it: Kustomize rejects an
+          # overlay whose base is one of its own parent directories.
+          KDIR="${KDIR%/}"
+          overlay="${KDIR}-ci"
+          base="../$(basename "$KDIR")"
           mkdir -p "$overlay"
           cat > "$overlay/kustomization.yaml" <<YAML
           apiVersion: kustomize.config.k8s.io/v1beta1
           kind: Kustomization
           resources:
-            - ../
+            - ${base}
           labels:
             - pairs:
                 app.kubernetes.io/name: "${APP}"
