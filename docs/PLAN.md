@@ -1,8 +1,8 @@
 # POC starter template plan
 
-Approved Dec 30, 2026. Build in progress: milestones 1 and 2 are in review; the cluster milestones wait until the cluster is back up.
+Approved Dec 30, 2026. Built Dec 30 to Jan 1: milestones 1 to 7 are done, and `poc-web` is the first real POC on the template. Still open: removing `poc-hello`, and testing a rollback and a secret delivered by the Vault Secrets Operator.
 
-This is the plan as approved, kept here so the repos and the plan stay together.
+This is the plan as approved, with what changed during the build marked in place and collected in section 15.
 
 ## 1. Goal
 
@@ -141,7 +141,7 @@ The POCs, `poc-template` and `poc-platform` all live in `apexkube-devops`. The c
 
 | Area | Change | Where |
 | --- | --- | --- |
-| Deploy runner | A second ARC runner scale set with `githubConfigUrl: https://github.com/apexkube-devops`, its own Helm release name, and the scale set still named `k8s-deploy` so workflows keep `runs-on: k8s-deploy`. The `woodez` set stays as it is. | `65-cicd.yml`, `arc-runner-values.yaml.j2`, `vars.yml` (a list of orgs in place of one `github_org`) |
+| Deploy runner | A second ARC runner scale set with `githubConfigUrl: https://github.com/apexkube-devops`, its own Helm release name and its own namespace (`arc-runners-apexkube-devops`), and the scale set still named `k8s-deploy` so workflows keep `runs-on: k8s-deploy`. The `woodez` set stays as it is. | `65-cicd.yml`, `arc-runner-values.yaml.j2`, `vars.yml` (a list of orgs in place of one `github_org`) |
 | Runner login | Install the ARC GitHub App the `woodez` runner already uses on `apexkube-devops`, and store that installation ID. The App's settings must allow installs on any account. | GitHub org settings, Ansible vault |
 | Runner group | The org's `Default` group, since GitHub Free has no custom runner groups. Public repos must be allowed on it if any POC is public. | `65-cicd.yml` creates a custom group today; for this org it uses `Default` |
 | Runner capacity | 2 runners per org, 4 in total; each runner pod requests 250m CPU and 256 MiB | `arc_max_runners` |
@@ -199,23 +199,23 @@ make image     # docker build, then run it on :8080
 
 ## 12. Starting a new POC
 
-1. **Use this template** on `apexkube-devops/poc-template` and name the repo.
-2. The `init` workflow runs once and opens a PR that renames the package and README to the repo name. Merge it.
-3. Run **onboard-app** in `apexkube-devops/platform-admin` with the app name and repo.
+1. **Use this template** on `apexkube-devops/poc-template` and name the repo. If its Actions runs never start, check that the org's Actions policy includes the new repo.
+2. Run **Actions → init → Run workflow** once. It renames the package and README to the repo name and commits the change. (It also runs on the first push to `main`; GitHub runs no workflow for the commit that creates the repo.)
+3. Run **onboard-app** in `apexkube-devops/platform-admin` with the app name and repo. The app is published at `http://<app>.lab.apexkube.xyz/`.
 4. If the app needs secrets, put them in Vault at `secret/k8s/<app>/app` and switch on the `vault-secret` component.
 5. Push to `main`. The pipeline builds, deploys and posts the URL in the run summary.
 6. When the POC is done, run **offboard-app** and archive the repo.
 
 ## 13. Build milestones
 
-1. **Platform workflows:** `apexkube-devops/poc-platform` with `ci.yml` and `build-deploy.yml`, tagged `v1`.
-2. **Template skeleton:** FastAPI app with its web page, Dockerfile, Makefile, tests, Kustomize base, caller workflow. Local run and CI green.
-3. **Cluster and org setup:** one infra repo PR for the `apexkube-devops` deploy runner, the admin runner, the Vault Secrets Operator and the RBAC changes. The GitHub App installs and org settings are yours.
-4. **Onboarding workflows:** `platform-admin` with `onboard-app` and `offboard-app`, tested on a throwaway app, `poc-hello`.
-5. **First deploy:** `poc-hello` from push to live, a rollback, and a secret delivered by the operator.
-6. **More components:** CronJob and PVC, each tested on `poc-hello`.
-7. **Port one real POC** to the template as proof. You'll pick which one later.
-8. **Docs and polish:** README, `CLAUDE.md`, `init` workflow, Dependabot. Remove `poc-hello`.
+1. **Platform workflows:** `apexkube-devops/poc-platform` with `ci.yml` and `build-deploy.yml`, tagged `v1`. *Done; now at `v1.0.1`.*
+2. **Template skeleton:** FastAPI app with its web page, Dockerfile, Makefile, tests, Kustomize base, caller workflow. Local run and CI green. *Done.*
+3. **Cluster and org setup:** one infra repo PR for the `apexkube-devops` deploy runner, the admin runner, the Vault Secrets Operator and the RBAC changes. The GitHub App installs and org settings are yours. *Done (infra #39 and #40).*
+4. **Onboarding workflows:** `platform-admin` with `onboard-app` and `offboard-app`, tested on a throwaway app, `poc-hello`. *onboard-app done and tested; offboard-app not run yet.*
+5. **First deploy:** `poc-hello` from push to live, a rollback, and a secret delivered by the operator. *Push to live done at `poc-hello.lab.apexkube.xyz`; rollback and operator secret not tested yet.*
+6. **More components:** CronJob and PVC, each tested on `poc-hello`. *Done.*
+7. **Port one real POC** to the template as proof. You'll pick which one later. *Done: `poc-web`, a new site styled like apexkube.xyz.*
+8. **Docs and polish:** README, `CLAUDE.md`, `init` workflow, Dependabot. Remove `poc-hello`. *init and Dependabot fixed; this plan updated; removing `poc-hello` waits on your go-ahead.*
 
 Each milestone would be its own PR for you to review.
 
@@ -230,7 +230,16 @@ Each milestone would be its own PR for you to review.
 | Secrets | Vault Secrets Operator |
 | Default app shape | API plus a simple web page |
 | HTTPS | Plain HTTP on the LAN for now |
+| Hostnames | `<app>.lab.apexkube.xyz`; public DNS `*.lab` points at the Gateway, so POCs answer on the LAN only (Jan 1) |
 | Repo names | `poc-template` and `poc-platform`, public |
-| First POC to port | Decided later (milestone 7) |
+| First real POC | `poc-web` (Jan 1) |
 
-Nothing else is open before the build starts.
+## 15. What changed during the build
+
+- **Kustomize overlay:** the CI overlay sits beside `deploy/` (`deploy-ci/`), because Kustomize rejects an overlay whose base is one of its parent folders.
+- **Runner namespaces:** each org's `k8s-deploy` scale set needs its own namespace, because the chart names its ServiceAccount and Roles after the scale set name.
+- **Onboarder token:** `create-github-app-token` can't request a Variables permission by name, so the token takes the onboarder App's own permissions, still limited to the one repo.
+- **Org secrets:** on GitHub Free a private repo can't read org-level secrets, so `ONBOARDER_APP_ID` and `ONBOARDER_APP_PRIVATE_KEY` live on `platform-admin` itself.
+- **First commit:** GitHub runs no workflow for the commit that creates a repo from a template, so `init` runs on the first push or by hand.
+- **Dependabot:** ignores minor and major `python` image bumps; POCs stay on 3.13 until moved on purpose.
+- **Hostnames:** `<app>.lab.apexkube.xyz`, set by onboarding. The domain is an onboarding choice, so a public domain can be added later.
