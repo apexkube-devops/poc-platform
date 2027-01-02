@@ -6,6 +6,8 @@
 # apexkube-devops/platform-admin). That sets:
 #   secrets:   KUBE_TOKEN, KUBE_CA
 #   variables: KUBE_NAMESPACE, APP_NAME, APP_HOSTNAME
+#   and, for a public app, APP_PUBLIC_HOSTNAME (its route then also attaches to
+#   its own HTTPS listener on Gateway "internet")
 #
 # Caller (pipeline.yml):
 #   deploy:
@@ -92,6 +94,7 @@ jobs:
       IMAGE: ${{ needs.build.outputs.image }}
       APP: ${{ vars.APP_NAME }}
       HOST: ${{ vars.APP_HOSTNAME }}
+      PUBLIC_HOST: ${{ vars.APP_PUBLIC_HOSTNAME }}
       NAMESPACE: ${{ vars.KUBE_NAMESPACE }}
       KDIR: ${{ inputs.kustomize-dir }}
     steps:
@@ -101,6 +104,10 @@ jobs:
           for v in APP NAMESPACE HOST; do [ -n "${!v}" ] || missing="$missing $v"; done
           if [ -n "$missing" ]; then
             echo "::error::Repo not onboarded (missing:$missing). Run onboard-app in apexkube-devops/platform-admin first."
+            exit 1
+          fi
+          if [ -n "$PUBLIC_HOST" ] && ! [[ "$PUBLIC_HOST" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.apexkube\.xyz$ ]]; then
+            echo "::error::APP_PUBLIC_HOSTNAME must be <name>.apexkube.xyz (set by onboard-app): '$PUBLIC_HOST'"
             exit 1
           fi
 
@@ -134,6 +141,16 @@ jobs:
           overlay="${KDIR}-ci"
           base="../$(basename "$KDIR")"
           mkdir -p "$overlay"
+          hostnames="[\"${HOST}\"]"
+          public_ref=""
+          if [ -n "$PUBLIC_HOST" ]; then
+            # Also serve the public name, on this app's own listener on Gateway "internet".
+            hostnames="[\"${HOST}\", \"${PUBLIC_HOST}\"]"
+            public_ref="
+                - op: add
+                  path: /spec/parentRefs/-
+                  value: { name: internet, namespace: gateway, sectionName: https-${APP} }"
+          fi
           cat > "$overlay/kustomization.yaml" <<YAML
           apiVersion: kustomize.config.k8s.io/v1beta1
           kind: Kustomization
@@ -152,7 +169,7 @@ jobs:
               patch: |-
                 - op: replace
                   path: /spec/hostnames
-                  value: ["${HOST}"]
+                  value: ${hostnames}${public_ref}
             - target: { kind: VaultAuth, name: app }
               patch: |-
                 - op: replace
@@ -207,8 +224,25 @@ jobs:
           done
           echo "::error::/healthz did not answer through the Service"; exit 1
 
+      - name: Check the public listener accepted the route
+        if: env.PUBLIC_HOST != ''
+        run: |
+          # The listener is onboard-app's to add. Without it the lab name still works,
+          # so this warns rather than fails.
+          for _ in 1 2 3 4 5 6; do
+            status="$(kubectl get httproute app -o json | jq -r --arg l "https-${APP}" \
+              '[.status.parents[]? | select(.parentRef.name == "internet" and .parentRef.sectionName == $l)
+                | .conditions[]? | select(.type == "Accepted") | .status + " " + .reason] | first // "none"')"
+            [ "${status%% *}" = True ] && { echo "Gateway internet accepted the route"; exit 0; }
+            sleep 5
+          done
+          echo "::warning::Gateway internet hasn't accepted the route (${status}). Run onboard-app with public_hostname ${PUBLIC_HOST}."
+
       - name: Summary
         if: always()
         run: |
           kubectl get deploy,pods,svc,httproute -o wide || true
           echo "### Deployed \`$IMAGE\` to \`$NAMESPACE\` → http://$HOST/" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$PUBLIC_HOST" ]; then
+            echo "Public: https://$PUBLIC_HOST/" >> "$GITHUB_STEP_SUMMARY"
+          fi
