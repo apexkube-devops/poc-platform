@@ -6,7 +6,7 @@ This is the plan as approved, kept here so the repos and the plan stay together.
 
 ## 1. Goal
 
-Start a new proof-of-concept and have it running on the homelab cluster at `http://<app>.apexkube.xyz/` within minutes, with GitHub Actions driving every step: lint, tests, image build, push and deploy. A new POC should need no copy-pasting from other repos and no hand edits to pipeline files.
+Start a new proof-of-concept and have it running on the homelab cluster at `http://<app>.lab.apexkube.xyz/` within minutes, with GitHub Actions driving every step: lint, tests, image build, push and deploy. A new POC should need no copy-pasting from other repos and no hand edits to pipeline files.
 
 Success looks like this:
 
@@ -127,7 +127,7 @@ Added: third-party actions pinned to commit SHAs, a run summary with the image a
 
 Fitted to what the cluster already enforces:
 
-- **Base:** Deployment (2 replicas, probes on `/healthz`, 50m–500m CPU and 64–256 MiB, non-root, no privilege escalation, all capabilities dropped), Service on port 80, HTTPRoute on Gateway `public` with host `<app>.apexkube.xyz`. No `namespace:` fields, so the deploy token's limits hold.
+- **Base:** Deployment (2 replicas, probes on `/healthz`, 50m–500m CPU and 64–256 MiB, non-root, no privilege escalation, all capabilities dropped), Service on port 80, HTTPRoute on Gateway `public` with host `<app>.lab.apexkube.xyz` (public DNS `*.lab.apexkube.xyz` points at the Gateway, so POCs answer on the LAN only). No `namespace:` fields, so the deploy token's limits hold.
 - **Components you switch on in `kustomization.yaml`:**
   - `vault-secret`: a `VaultAuth` and a `VaultStaticSecret` for the Vault Secrets Operator (section 10).
   - `cronjob`: for scheduled POCs like `fi-agent`, so they stop depending on your Mac staying awake.
